@@ -17,22 +17,15 @@ var connectionString = EnsurePoolingInConnectionString(
     configuration.GetConnectionString("Default")
     ?? throw new InvalidOperationException("Connection string 'Default' is missing."));
 
-var apiSources = new List<ApiSourceConfig>();
-foreach (var child in configuration.GetSection("ApiSources").GetChildren())
-{
-    apiSources.Add(new ApiSourceConfig
-    {
-        Name = child["Name"] ?? string.Empty,
-        Url = child["Url"] ?? string.Empty,
-        ApiKey = child["ApiKey"] ?? string.Empty
-    });
-}
+var apiSources = await LoadApiSourcesAsync(connectionString).ConfigureAwait(false);
 
 if (apiSources.Count == 0)
 {
-    Console.WriteLine("No ApiSources configured.");
+    Console.WriteLine("No API sources configured.");
     return;
 }
+
+var runLoadDate = DateTime.UtcNow;
 
 var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
@@ -42,7 +35,8 @@ var tasks = apiSources.Select(source => ProcessSourceAsync(
     source,
     connectionString,
     httpClient,
-    jsonOptions)).ToArray();
+    jsonOptions,
+    runLoadDate)).ToArray();
 
 var results = await Task.WhenAll(tasks);
 
@@ -72,11 +66,27 @@ static string EnsurePoolingInConnectionString(string cs)
     return cs + sep + "Pooling=true;MinimumPoolSize=0;MaximumPoolSize=32;";
 }
 
+static async Task<List<ApiSourceConfig>> LoadApiSourcesAsync(string connectionString)
+{
+    const string sql = """
+        SELECT Name, Url, ApiKey
+        FROM `myrenter-data`.automaster_api_sources
+        WHERE IsActive = 1
+        ORDER BY Id;
+        """;
+
+    await using var connection = new MySqlConnection(connectionString);
+    await connection.OpenAsync().ConfigureAwait(false);
+    var rows = await connection.QueryAsync<ApiSourceConfig>(sql).ConfigureAwait(false);
+    return rows.ToList();
+}
+
 static async Task<SourceProcessResult> ProcessSourceAsync(
     ApiSourceConfig source,
     string connectionString,
     HttpClient httpClient,
-    JsonSerializerOptions jsonOptions)
+    JsonSerializerOptions jsonOptions,
+    DateTime runLoadDate)
 {
     var result = new SourceProcessResult(source.Name);
 
@@ -108,7 +118,10 @@ static async Task<SourceProcessResult> ProcessSourceAsync(
             records = records.Take(MaxRecordsPerSource).ToList();
 
         foreach (var r in records)
+        {
             r.SourceName = source.Name;
+            r.LoadDate = runLoadDate;
+        }
 
         result.Fetched = records.Count;
         result.CompletedHttpAndParse = true;
@@ -128,7 +141,7 @@ static async Task<SourceProcessResult> ProcessSourceAsync(
         {
             try
             {
-                var affectedRows = await BulkInsertBatchAsync(connection, batch).ConfigureAwait(false);
+                var affectedRows = await BulkInsertBatchAsync(connection, batch, runLoadDate).ConfigureAwait(false);
                 result.Inserted += affectedRows;
             }
             catch (Exception ex)
@@ -150,7 +163,7 @@ static async Task<SourceProcessResult> ProcessSourceAsync(
     return result;
 }
 
-static async Task<int> BulkInsertBatchAsync(MySqlConnection connection, DealRecord[] batch)
+static async Task<int> BulkInsertBatchAsync(MySqlConnection connection, DealRecord[] batch, DateTime loadDateUtc)
 {
     if (batch.Length == 0)
         return 0;
@@ -159,7 +172,7 @@ static async Task<int> BulkInsertBatchAsync(MySqlConnection connection, DealReco
         "SourceName, DealId, DealerId, Customer, FirstName, LastName, MiddleName, " +
         "MobileNumber, Email, ZipCode, Vin, TransactionType, VerifyingNewVin, " +
         "StartDate, EndDate, SendEmail, TermType, Term, IsCdw, IsCpi, IsMonitoring, " +
-        "AutoInsPolicyNumber, AutoInsCarrierName, MetaData";
+        "AutoInsPolicyNumber, AutoInsCarrierName, MetaData, LoadDate";
 
     var valueRows = new List<string>(batch.Length);
     var parameters = new DynamicParameters();
@@ -172,7 +185,7 @@ static async Task<int> BulkInsertBatchAsync(MySqlConnection connection, DealReco
             $"(@SourceName{s}, @DealId{s}, @DealerId{s}, @Customer{s}, @FirstName{s}, @LastName{s}, @MiddleName{s}, " +
             $"@MobileNumber{s}, @Email{s}, @ZipCode{s}, @Vin{s}, @TransactionType{s}, @VerifyingNewVin{s}, " +
             $"@StartDate{s}, @EndDate{s}, @SendEmail{s}, @TermType{s}, @Term{s}, @IsCdw{s}, @IsCpi{s}, @IsMonitoring{s}, " +
-            $"@AutoInsPolicyNumber{s}, @AutoInsCarrierName{s}, @MetaData{s})");
+            $"@AutoInsPolicyNumber{s}, @AutoInsCarrierName{s}, @MetaData{s}, @LoadDate)");
 
         parameters.Add("SourceName" + s, item.SourceName);
         parameters.Add("DealId" + s, item.DealId);
@@ -199,6 +212,8 @@ static async Task<int> BulkInsertBatchAsync(MySqlConnection connection, DealReco
         parameters.Add("AutoInsCarrierName" + s, item.AutoInsCarrierName);
         parameters.Add("MetaData" + s, item.MetaData);
     }
+
+    parameters.Add("LoadDate", loadDateUtc);
 
     var sql =
         "INSERT INTO `myrenter-data`.automaster_deal_records (" + columns + ") VALUES " +

@@ -6,6 +6,8 @@ public sealed class DealRecord
 {
     public string? SourceName { get; set; }
 
+    public DateTime LoadDate { get; set; }
+
     public string? DealId { get; set; }
 
     public string? DealerId { get; set; }
